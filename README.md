@@ -18,7 +18,7 @@ The full replacement contract and intentional exclusions are in [docs/feature-pa
 
 ## Storage model
 
-DMARC aggregate XML already groups messages by a result combination. Bifrost stores one provider report row plus its aggregate `record` elements; it does not insert one row per email. Message volume is the sum of each record's `count`. The included fixture represents 6,000 messages with two aggregate rows.
+DMARC aggregate XML already groups messages by a result combination. Bifrost stores one provider report row plus its aggregate `record` elements; it does not insert one row per email. Message volume is the sum of each record's `count`. The included fixture represents 6,000 messages with two aggregate rows. A report is identified by its reporter, report ID, policy domain, and UTC date range. A replay of the same report is a duplicate, and different content under the same identity is rejected rather than counted again. An ingest interrupted after it claimed a report stays marked unfinished, and a replay is refused instead of adding its totals again. Rows stored under the earlier identity, which omitted the policy domain, are still recognized for the same domain.
 
 The parser rejects XML entities and document types, limits decompressed reports to 20 MB, and accepts XML, gzip, or a zip containing exactly one XML report. Email Investigation returns authentication metadata and findings, not message content.
 

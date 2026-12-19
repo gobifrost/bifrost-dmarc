@@ -126,6 +126,7 @@ tables:
         - {name: report_id, type: string, required: true}
         - {name: reporter, type: string}
         - {name: reporter_email, type: string}
+        - {name: report_fingerprint, type: string}
         - {name: date_begin, type: datetime}
         - {name: date_end, type: datetime}
         - {name: domain, type: string, required: true}
@@ -138,6 +139,7 @@ tables:
         - {name: svix_id, type: string}
         - {name: filename, type: string}
         - {name: ingested_at, type: datetime}
+        - {name: ingest_status, type: string}
     policies: [*admin_bypass, *dmarc_users_read, *dmarc_users_write]
 
   7952c497-d881-4eef-af46-3e0d789ca30c:

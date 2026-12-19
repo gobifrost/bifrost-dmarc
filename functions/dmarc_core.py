@@ -111,7 +111,7 @@ def parse_dmarc_xml(xml_bytes: bytes) -> dict[str, Any]:
     date_end = _integer(_text(metadata, "date_range/end"))
     report_id = _text(metadata, "report_id")
     reporter = _text(metadata, "org_name") or _text(metadata, "email") or "Unknown"
-    domain = _text(policy, "domain").lower()
+    domain = _text(policy, "domain").lower().rstrip(".")
     if not report_id or not domain or not date_begin or not date_end:
         raise ValueError("DMARC report is missing report ID, domain, or date range")
 

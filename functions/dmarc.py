@@ -2443,6 +2443,61 @@ async def _domain_for_report(domain_name: str) -> dict[str, Any]:
     return {"id": domain_id, **data}
 
 
+def _report_key(report: dict[str, Any]) -> str:
+    """Identify one aggregate report by reporter, report ID, policy domain, and UTC period.
+
+    Receivers can reuse a report ID across the domains they report on, so the
+    policy domain is part of the identity. JSON keeps the field boundaries
+    unambiguous when a report ID contains the separator.
+    """
+    return _doc_id(
+        "rua-report",
+        json.dumps(
+            [
+                report["reporter"],
+                report["report_id"],
+                report["domain"],
+                report["date_begin"],
+                report["date_end"],
+            ],
+            separators=(",", ":"),
+        ),
+    )
+
+
+def _legacy_report_key(report: dict[str, Any]) -> str:
+    """Return the key used before the policy domain joined the report identity."""
+    return _doc_id(
+        report["reporter"], report["report_id"], report["date_begin"], report["date_end"]
+    )
+
+
+def _report_fingerprint(report: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(report, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+async def _existing_report(report: dict[str, Any], report_key: str) -> dict[str, Any] | None:
+    existing = _row(await tables.get(T_REPORTS, report_key))
+    if existing:
+        return existing
+    # Rows stored before the domain joined the identity use the legacy key.
+    # They are the same report only when their stored domain matches.
+    legacy = _row(await tables.get(T_REPORTS, _legacy_report_key(report)))
+    if legacy and str(legacy.get("domain") or "").lower().rstrip(".") == report["domain"]:
+        return legacy
+    return None
+
+
+def _check_report_conflict(existing: dict[str, Any], fingerprint: str) -> None:
+    if existing.get("report_fingerprint") not in (None, "", fingerprint):
+        raise UserError(
+            "A DMARC report with the same reporter, report ID, domain, and period "
+            "was already stored with different content."
+        )
+
+
 async def _save_report(
     report: dict[str, Any],
     *,
@@ -2450,11 +2505,22 @@ async def _save_report(
     svix_id: str,
     filename: str,
 ) -> dict[str, Any]:
-    report_key = _doc_id(
-        report["reporter"], report["report_id"], report["date_begin"], report["date_end"]
-    )
-    if await tables.get(T_REPORTS, report_key):
-        return {"report_key": report_key, "duplicate": True, "messages": 0, "records": 0}
+    report_key = _report_key(report)
+    fingerprint = _report_fingerprint(report)
+    existing_report = await _existing_report(report, report_key)
+    if existing_report:
+        _check_report_conflict(existing_report, fingerprint)
+        if existing_report.get("ingest_status") == "processing":
+            raise UserError(
+                "A previous ingest of this DMARC report did not finish. "
+                "Check Workflow History before replaying it."
+            )
+        return {
+            "report_key": existing_report["id"],
+            "duplicate": True,
+            "messages": 0,
+            "records": 0,
+        }
 
     domain = await _domain_for_report(report["domain"])
     organization_id = domain.get("organization_id") or ""
@@ -2468,6 +2534,7 @@ async def _save_report(
                 "report_id": report["report_id"],
                 "reporter": report["reporter"],
                 "reporter_email": report["reporter_email"],
+                "report_fingerprint": fingerprint,
                 "date_begin": datetime.fromtimestamp(
                     report["date_begin"], tz=timezone.utc
                 ).isoformat(),
@@ -2484,6 +2551,7 @@ async def _save_report(
                 "svix_id": svix_id,
                 "filename": filename,
                 "ingested_at": ingested_at,
+                "ingest_status": "processing",
             },
             id=report_key,
         )
@@ -2493,6 +2561,9 @@ async def _save_report(
         # winner may write record rows or increment daily totals.
         if getattr(getattr(exc, "response", None), "status_code", None) != 409:
             raise
+        winner = _row(await tables.get(T_REPORTS, report_key))
+        if winner:
+            _check_report_conflict(winner, fingerprint)
         logger.info("DMARC report %s was already claimed by another execution", report_key)
         return {"report_key": report_key, "duplicate": True, "messages": 0, "records": 0}
 
@@ -2533,6 +2604,9 @@ async def _save_report(
         "updated_at": ingested_at,
     }
     await tables.upsert(T_DAILY, daily_id, daily)
+    # Until this mark lands, a replay finds the claim unfinished and is refused,
+    # so an interrupted ingest is visible and never adds its totals twice.
+    await tables.update(T_REPORTS, report_key, {"ingest_status": "complete"})
     return {
         "report_key": report_key,
         "duplicate": False,

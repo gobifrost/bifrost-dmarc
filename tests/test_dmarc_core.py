@@ -64,6 +64,12 @@ def test_parse_provider_aggregated_records_and_message_counts():
     assert report["records"][1]["classification"] == "forwarded"
 
 
+def test_parse_normalizes_policy_domain_case_and_trailing_dot():
+    report = parse_dmarc_xml(REPORT.replace(b"<domain>example.com</domain>", b"<domain>Example.COM.</domain>"))
+
+    assert report["domain"] == "example.com"
+
+
 def test_summarize_records_keeps_volume_separate_from_row_count():
     report = parse_dmarc_xml(REPORT)
 

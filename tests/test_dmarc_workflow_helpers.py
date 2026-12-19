@@ -76,9 +76,7 @@ def test_save_report_treats_concurrent_report_claim_as_duplicate(monkeypatch):
     )
 
     assert result == {
-        "report_key": dmarc._doc_id(
-            "receiver.example", "report-1", 1_786_579_200, 1_786_665_600
-        ),
+        "report_key": dmarc._report_key(_aggregate_report_fixture()),
         "duplicate": True,
         "messages": 0,
         "records": 0,
@@ -112,6 +110,159 @@ def test_save_report_does_not_hide_non_conflict_insert_errors(monkeypatch):
                 filename="report.xml.gz",
             )
         )
+
+
+class _ReportTables:
+    """In-memory stand-in for the report, record, and daily-metric tables."""
+
+    def __init__(self):
+        self.rows = {}
+
+    async def get(self, table, row_id):
+        data = self.rows.get((table, row_id))
+        return {"id": row_id, "data": dict(data)} if data is not None else None
+
+    async def insert(self, table, values, *, id):
+        if (table, id) in self.rows:
+            conflict = RuntimeError("Resource already exists")
+            conflict.response = SimpleNamespace(status_code=409)
+            raise conflict
+        self.rows[table, id] = dict(values)
+
+    async def upsert(self, table, row_id, values):
+        self.rows[table, row_id] = dict(values)
+
+    async def update(self, table, row_id, values):
+        self.rows[table, row_id].update(values)
+
+    def table(self, name):
+        return {row_id: data for (kind, row_id), data in self.rows.items() if kind == name}
+
+
+@pytest.fixture
+def report_tables(monkeypatch):
+    store = _ReportTables()
+
+    async def domain_for_report(domain):
+        return {"organization_id": "", "organization_name": ""}
+
+    for name in ("get", "insert", "upsert", "update"):
+        monkeypatch.setattr(dmarc.tables, name, getattr(store, name))
+    monkeypatch.setattr(dmarc, "_domain_for_report", domain_for_report)
+    return store
+
+
+def _save(report):
+    return asyncio.run(
+        dmarc._save_report(
+            report, email_id="email-1", svix_id="svix-1", filename="report.xml"
+        )
+    )
+
+
+def test_same_report_id_on_two_domains_stores_both_reports(report_tables):
+    first = _aggregate_report_fixture()
+    second = {**_aggregate_report_fixture(), "domain": "other.example"}
+
+    assert _save(first)["duplicate"] is False
+    assert _save(second)["duplicate"] is False
+
+    assert len(report_tables.table(dmarc.T_REPORTS)) == 2
+    assert {row["domain"]: row["total"] for row in report_tables.table(dmarc.T_DAILY).values()} == {
+        "example.com": 3,
+        "other.example": 3,
+    }
+
+
+def test_report_period_is_part_of_the_identity(report_tables):
+    _save(_aggregate_report_fixture())
+    later = {**_aggregate_report_fixture(), "date_end": 1_786_665_601}
+
+    assert _save(later)["duplicate"] is False
+    assert len(report_tables.table(dmarc.T_REPORTS)) == 2
+
+
+def test_replayed_report_is_a_duplicate_and_does_not_count_twice(report_tables):
+    stored = _save(_aggregate_report_fixture())
+    replay = _save(_aggregate_report_fixture())
+
+    assert replay == {"report_key": stored["report_key"], "duplicate": True, "messages": 0, "records": 0}
+    report = report_tables.table(dmarc.T_REPORTS)[stored["report_key"]]
+    assert report["ingest_status"] == "complete"
+    assert next(iter(report_tables.table(dmarc.T_DAILY).values()))["total"] == 3
+
+
+def test_changed_content_under_the_same_identity_is_rejected(report_tables):
+    _save(_aggregate_report_fixture())
+    corrected = _aggregate_report_fixture()
+    corrected["records"][0]["count"] = 4
+    corrected["message_count"] = 4
+
+    with pytest.raises(UserError, match="different content"):
+        _save(corrected)
+
+    assert len(report_tables.table(dmarc.T_RECORDS)) == 1
+    assert next(iter(report_tables.table(dmarc.T_DAILY).values()))["total"] == 3
+
+
+def test_conflicting_concurrent_claim_is_rejected(monkeypatch, report_tables):
+    report = _aggregate_report_fixture()
+    report_tables.rows[dmarc.T_REPORTS, dmarc._report_key(report)] = {
+        "domain": "example.com",
+        "report_fingerprint": "another-payload",
+        "ingest_status": "processing",
+    }
+    reads = []
+
+    async def get_before_claim(table, row_id):
+        # The first read misses, as it would when both deliveries read before either inserts.
+        reads.append(row_id)
+        return None if len(reads) <= 2 else await report_tables.get(table, row_id)
+
+    monkeypatch.setattr(dmarc.tables, "get", get_before_claim)
+
+    with pytest.raises(UserError, match="different content"):
+        _save(report)
+    assert not report_tables.table(dmarc.T_DAILY)
+
+
+def test_interrupted_ingest_is_refused_instead_of_counted_again(report_tables):
+    report = _aggregate_report_fixture()
+    report_tables.rows[dmarc.T_REPORTS, dmarc._report_key(report)] = {
+        "domain": "example.com",
+        "report_fingerprint": dmarc._report_fingerprint(report),
+        "ingest_status": "processing",
+    }
+
+    with pytest.raises(UserError, match="did not finish"):
+        _save(report)
+
+    assert not report_tables.table(dmarc.T_RECORDS)
+    assert not report_tables.table(dmarc.T_DAILY)
+
+
+def test_legacy_report_row_for_the_same_domain_is_a_duplicate(report_tables):
+    report = _aggregate_report_fixture()
+    legacy_key = dmarc._legacy_report_key(report)
+    report_tables.rows[dmarc.T_REPORTS, legacy_key] = {"domain": "example.com"}
+
+    result = _save(report)
+
+    assert result == {"report_key": legacy_key, "duplicate": True, "messages": 0, "records": 0}
+    assert not report_tables.table(dmarc.T_DAILY)
+
+
+def test_legacy_report_row_for_another_domain_does_not_hide_this_report(report_tables):
+    report = _aggregate_report_fixture()
+    report_tables.rows[dmarc.T_REPORTS, dmarc._legacy_report_key(report)] = {
+        "domain": "other.example"
+    }
+
+    result = _save(report)
+
+    assert result["duplicate"] is False
+    assert result["report_key"] == dmarc._report_key(report)
+    assert next(iter(report_tables.table(dmarc.T_DAILY).values()))["total"] == 3
 
 
 def test_organization_name_normalization_is_exact_but_punctuation_insensitive():
