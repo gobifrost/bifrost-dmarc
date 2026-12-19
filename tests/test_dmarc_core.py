@@ -14,6 +14,7 @@ from functions.dmarc_core import (
     parse_mailboxes,
     summarize_records,
     unpack_report,
+    unpack_reports,
 )
 
 
@@ -86,6 +87,94 @@ def test_unpack_single_xml_from_zip():
         archive.writestr("google!example.com!report.xml", REPORT)
 
     assert unpack_report("report.zip", archive_bytes.getvalue()) == REPORT
+
+
+def _zip(*entries: tuple[str, bytes]) -> bytes:
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, "w") as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+    return archive_bytes.getvalue()
+
+
+def test_unpack_multi_report_zip_returns_every_xml_member():
+    second = REPORT.replace(b"test-report-1", b"test-report-2")
+    content = _zip(("one.xml", REPORT), ("nested/two.xml", second), ("notes.txt", b"not a report"))
+
+    reports = unpack_reports("reports.zip", content)
+
+    assert reports == [("one.xml", REPORT), ("nested/two.xml", second)]
+
+
+def test_unpack_report_still_requires_exactly_one_report():
+    with pytest.raises(ValueError, match="exactly one XML report"):
+        unpack_report("reports.zip", _zip(("one.xml", REPORT), ("two.xml", REPORT)))
+
+
+def test_unreadable_zip_member_is_rejected_without_dropping_siblings(monkeypatch):
+    import functions.dmarc_core as dmarc_core
+
+    monkeypatch.setattr(dmarc_core, "MAX_REPORT_BYTES", len(REPORT))
+    rejected = []
+
+    reports = unpack_reports(
+        "reports.zip",
+        _zip(("big.xml", REPORT + b" "), ("good.xml", REPORT)),
+        reject=rejected.append,
+    )
+
+    assert reports == [("good.xml", REPORT)]
+    assert rejected == ["DMARC zip member exceeds the decompressed size limit"]
+
+
+def test_zip_with_no_readable_report_fails():
+    with pytest.raises(ValueError, match="no readable XML report"):
+        unpack_reports("reports.zip", _zip(("notes.txt", b"not a report")))
+
+
+@pytest.mark.parametrize(
+    ("entries", "message"),
+    [
+        ([(f"{index}.txt", b"x") for index in range(21)], "entry-count limit"),
+        ([(f"{index}.xml", REPORT) for index in range(11)], "report-count limit"),
+    ],
+)
+def test_zip_archive_limits_still_apply(entries, message):
+    with pytest.raises(ValueError, match=message):
+        unpack_reports("reports.zip", _zip(*entries))
+
+
+def test_zip_total_decompressed_size_is_bounded(monkeypatch):
+    import functions.dmarc_core as dmarc_core
+
+    monkeypatch.setattr(dmarc_core, "MAX_REPORT_BYTES", len(REPORT) + 10)
+
+    with pytest.raises(ValueError, match="decompressed size limit"):
+        unpack_reports("reports.zip", _zip(("one.xml", REPORT), ("two.xml", REPORT)))
+
+
+def test_dmarc_2_0_namespace_parses_like_an_unqualified_report():
+    qualified = REPORT.replace(
+        b"<feedback>", b'<feedback xmlns="urn:ietf:params:xml:ns:dmarc-2.0">'
+    )
+
+    assert parse_dmarc_xml(qualified) == parse_dmarc_xml(REPORT)
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        b'<feedback xmlns="urn:example:not-dmarc">',
+        b'<x:feedback xmlns:x="urn:example:not-dmarc">',
+    ],
+)
+def test_unknown_namespace_is_not_a_dmarc_report(root):
+    content = REPORT.replace(b"<feedback>", root)
+    if root.startswith(b"<x:"):
+        content = content.replace(b"</feedback>", b"</x:feedback>")
+
+    with pytest.raises(ValueError, match="not a DMARC aggregate report"):
+        parse_dmarc_xml(content)
 
 
 def test_rejects_doctype_and_entities():

@@ -12,6 +12,8 @@ import json
 import logging
 import re
 import secrets
+import zipfile
+import zlib
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -28,7 +30,7 @@ from functions.dmarc_core import (
     parse_dmarc_xml,
     parse_mailboxes,
     summarize_records,
-    unpack_report,
+    unpack_reports,
 )
 
 logger = logging.getLogger(__name__)
@@ -2548,22 +2550,44 @@ async def _ingest_attachments(
     svix_id: str,
 ) -> dict[str, Any]:
     results = []
+    failures: list[str] = []
     for filename, content in attachments:
-        xml_bytes = unpack_report(filename, content)
-        report = parse_dmarc_xml(xml_bytes)
-        results.append(
-            await _save_report(
-                report,
-                email_id=email_id,
-                svix_id=svix_id,
-                filename=filename,
+        try:
+            reports = unpack_reports(filename, content, reject=failures.append)
+        except (OSError, EOFError, zipfile.BadZipFile, zlib.error):
+            failures.append("DMARC attachment is a corrupt gzip or zip archive")
+            continue
+        except ValueError as exc:
+            failures.append(str(exc))
+            continue
+        for report_name, xml_bytes in reports:
+            # Each report in an archive stands alone: a malformed member is
+            # recorded without discarding the valid reports beside it.
+            try:
+                report = parse_dmarc_xml(xml_bytes)
+            except ValueError as exc:
+                failures.append(str(exc))
+                continue
+            results.append(
+                await _save_report(
+                    report,
+                    email_id=email_id,
+                    svix_id=svix_id,
+                    filename=report_name,
+                )
             )
-        )
+    rejected = ""
+    if failures:
+        rejected = f"{len(failures)} rejected: " + "; ".join(dict.fromkeys(failures))
+    if not results:
+        raise UserError(rejected or "No DMARC report was found in the attachments.")
     return {
         "reports": len(results),
         "duplicates": sum(int(result["duplicate"]) for result in results),
         "records": sum(result["records"] for result in results),
         "messages": sum(result["messages"] for result in results),
+        "rejected": len(failures),
+        "error": rejected,
         "results": results,
     }
 
@@ -2757,7 +2781,7 @@ async def ingest_resend_event(
                 "report_count": int(result.get("reports") or 0),
                 "message_count": int(result.get("messages") or 0),
                 "ignore_reason": result.get("reason") or "",
-                "error": "",
+                "error": result.get("error") or "",
             },
         )
         return {"duplicate": False, "email_id": email_id, "completed_at": completed_at, **result}

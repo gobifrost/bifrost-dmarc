@@ -7,7 +7,7 @@ Bifrost DMARC is a distributable Bifrost Solution for multi-organization DMARC r
 - Overview dashboard with policy posture, DNS coverage, message-volume/compliance trends, top sending sources, and ingest health.
 - Searchable Bifrost Organizations mapped to a cached Cloudflare domain inventory, including explicit unmapped state and manual Cloudflare-account overrides. Table-backed changes appear live without reloading the inventory.
 - Real-time Resend inbound handling for aggregate reports and time-limited investigation addresses.
-- Safe XML, gzip, and single-report zip parsing; report and event deduplication; provider-level aggregate storage.
+- Safe XML, gzip, and multi-report zip parsing; report and event deduplication; provider-level aggregate storage.
 - Aggregate, authentication-issue, and inbound-activity reports with search, source filters, nested sending-source drilldown, and CSV export.
 - Email Investigation using a generated 24-hour address or an uploaded EML.
 - Plain-language DMARC and SPF builders with live Cloudflare checks, validation, duplicate-record refusal, guarded writeback, manual-DNS fallback, and audit history.
@@ -20,7 +20,7 @@ The full replacement contract and intentional exclusions are in [docs/feature-pa
 
 DMARC aggregate XML already groups messages by a result combination. Bifrost stores one provider report row plus its aggregate `record` elements; it does not insert one row per email. Message volume is the sum of each record's `count`. The included fixture represents 6,000 messages with two aggregate rows.
 
-The parser rejects XML entities and document types, limits decompressed reports to 20 MB, and accepts XML, gzip, or a zip containing exactly one XML report. Email Investigation returns authentication metadata and findings, not message content.
+The parser rejects XML entities and document types, limits decompressed reports to 20 MB, and accepts XML, gzip, or a zip of up to 10 XML reports (20 entries and 20 MB decompressed in total). Each report in a zip is processed on its own; a member that cannot be read or parsed is recorded on the inbound delivery without discarding its valid siblings. Reports in the DMARC 2.0 namespace (`urn:ietf:params:xml:ns:dmarc-2.0`) are read like RFC 7489 reports; any other namespace is rejected. Email Investigation returns authentication metadata and findings, not message content.
 
 ## Live data architecture
 

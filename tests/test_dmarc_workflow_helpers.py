@@ -1927,3 +1927,118 @@ def test_quarantine_migration_requires_current_compliant_evidence():
         "domain-1",
         {"total": 1000, "compliant": 970, "last_date": today},
     )
+
+
+def _report_xml(report_id: str) -> bytes:
+    return f"""<feedback>
+  <report_metadata>
+    <org_name>receiver.example</org_name>
+    <report_id>{report_id}</report_id>
+    <date_range><begin>1786579200</begin><end>1786665599</end></date_range>
+  </report_metadata>
+  <policy_published><domain>example.com</domain><p>none</p></policy_published>
+  <record>
+    <row>
+      <source_ip>192.0.2.10</source_ip><count>7</count>
+      <policy_evaluated><disposition>none</disposition><dkim>pass</dkim><spf>pass</spf></policy_evaluated>
+    </row>
+    <identifiers><header_from>example.com</header_from></identifiers>
+  </record>
+</feedback>""".encode()
+
+
+def _zip_bytes(*entries: tuple[str, bytes]) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _capture_saved_reports(monkeypatch) -> list[tuple[str, str]]:
+    saved = []
+
+    async def save_report(report, *, email_id, svix_id, filename):
+        saved.append((report["report_id"], filename))
+        return {"report_key": report["report_id"], "duplicate": False, "messages": 7, "records": 1}
+
+    monkeypatch.setattr(dmarc, "_save_report", save_report)
+    return saved
+
+
+def test_multi_report_zip_saves_each_report(monkeypatch):
+    saved = _capture_saved_reports(monkeypatch)
+    content = _zip_bytes(("one.xml", _report_xml("first")), ("two.xml", _report_xml("second")))
+
+    result = asyncio.run(
+        dmarc._ingest_attachments([("reports.zip", content)], email_id="email-1", svix_id="svix-1")
+    )
+
+    assert saved == [("first", "one.xml"), ("second", "two.xml")]
+    assert (result["reports"], result["messages"], result["rejected"], result["error"]) == (2, 14, 0, "")
+
+
+def test_malformed_zip_member_is_reported_without_dropping_valid_siblings(monkeypatch):
+    saved = _capture_saved_reports(monkeypatch)
+    content = _zip_bytes(("bad.xml", b"<feedback>broken"), ("good.xml", _report_xml("good")))
+
+    result = asyncio.run(
+        dmarc._ingest_attachments(
+            [("reports.zip", content), ("other.gz", b"\x1f\x8bnot gzip")],
+            email_id="email-1",
+            svix_id="svix-1",
+        )
+    )
+
+    assert saved == [("good", "good.xml")]
+    assert (result["reports"], result["rejected"]) == (1, 2)
+    assert result["error"].startswith("2 rejected: Invalid DMARC XML")
+    assert "corrupt gzip or zip archive" in result["error"]
+
+
+def test_attachments_with_no_valid_report_fail_with_the_reasons(monkeypatch):
+    saved = _capture_saved_reports(monkeypatch)
+    content = _zip_bytes(("bad.xml", b"<feedback>broken"))
+
+    with pytest.raises(UserError, match="1 rejected: Invalid DMARC XML"):
+        asyncio.run(
+            dmarc._ingest_attachments([("reports.zip", content)], email_id="email-1", svix_id="svix-1")
+        )
+    assert saved == []
+
+
+def test_inbound_delivery_records_rejected_members(monkeypatch):
+    updates = []
+
+    async def get_row(table, row_id):
+        return None
+
+    async def upsert(table, row_id, values):
+        pass
+
+    async def update(table, row_id, values):
+        updates.append(values)
+
+    async def resend_email(email_id):
+        return {"to": ["rua@dmarc.example.com"]}
+
+    async def route(**kwargs):
+        return {"route": "aggregate", "reports": 1, "messages": 7, "error": "1 rejected: Invalid DMARC XML"}
+
+    async def config_get(key, default=None):
+        return default
+
+    monkeypatch.setattr(dmarc.tables, "get", get_row)
+    monkeypatch.setattr(dmarc.tables, "upsert", upsert)
+    monkeypatch.setattr(dmarc.tables, "update", update)
+    monkeypatch.setattr(dmarc.config, "get", config_get)
+    monkeypatch.setattr(dmarc, "_resend_email", resend_email)
+    monkeypatch.setattr(dmarc, "_route_received_email", route)
+
+    asyncio.run(dmarc.ingest_resend_event(data={"email_id": "email-1"}, type="email.received"))
+
+    assert updates[-1]["status"] == "completed"
+    assert updates[-1]["error"] == "1 rejected: Invalid DMARC XML"

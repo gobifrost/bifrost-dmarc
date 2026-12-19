@@ -7,7 +7,9 @@ import io
 import ipaddress
 import re
 import zipfile
+import zlib
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesParser
@@ -16,6 +18,9 @@ from typing import Any
 from xml.etree import ElementTree
 
 MAX_REPORT_BYTES = 20 * 1024 * 1024
+MAX_ZIP_ENTRIES = 20
+MAX_ZIP_REPORTS = 10
+DMARC_NAMESPACES = ("urn:ietf:params:xml:ns:dmarc-2.0",)
 MAX_EML_BYTES = 25 * 1024 * 1024
 DMARC_POLICIES = {"none", "quarantine", "reject"}
 ALIGNMENT_MODES = {"r", "s"}
@@ -34,31 +39,83 @@ def _integer(value: str, default: int = 0) -> int:
         return default
 
 
-def unpack_report(filename: str, content: bytes) -> bytes:
-    """Return XML bytes from a plain, gzip, or single-report zip attachment."""
+def _read_bounded(stream: Any) -> bytes:
+    data = stream.read(MAX_REPORT_BYTES + 1)
+    if len(data) > MAX_REPORT_BYTES:
+        raise ValueError("DMARC report exceeds the decompressed size limit")
+    return data
+
+
+def unpack_reports(
+    filename: str,
+    content: bytes,
+    *,
+    reject: Callable[[str], None] | None = None,
+) -> list[tuple[str, bytes]]:
+    """Return every XML report carried by a plain, gzip, or zip attachment.
+
+    A zip may hold several independent aggregate reports. A member that cannot
+    be read within the archive limits is passed to ``reject`` and skipped, so it
+    does not discard its valid siblings. A zip with no readable report fails.
+    """
     lower_name = filename.lower()
     if lower_name.endswith((".gz", ".gzip")) or content.startswith(b"\x1f\x8b"):
         with gzip.GzipFile(fileobj=io.BytesIO(content)) as archive:
-            xml_bytes = archive.read(MAX_REPORT_BYTES + 1)
-    elif lower_name.endswith(".zip") or content.startswith(b"PK\x03\x04"):
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            candidates = [
-                member
-                for member in archive.infolist()
-                if not member.is_dir() and member.filename.lower().endswith(".xml")
-            ]
-            if len(candidates) != 1:
-                raise ValueError("DMARC zip attachment must contain exactly one XML report")
-            if candidates[0].file_size > MAX_REPORT_BYTES:
-                raise ValueError("DMARC report exceeds the decompressed size limit")
-            with archive.open(candidates[0]) as report_file:
-                xml_bytes = report_file.read(MAX_REPORT_BYTES + 1)
-    else:
-        xml_bytes = content
-
-    if len(xml_bytes) > MAX_REPORT_BYTES:
+            return [(filename, _read_bounded(archive))]
+    if lower_name.endswith(".zip") or content.startswith(b"PK\x03\x04"):
+        return _zip_reports(content, reject or (lambda reason: None))
+    if len(content) > MAX_REPORT_BYTES:
         raise ValueError("DMARC report exceeds the decompressed size limit")
-    return xml_bytes
+    return [(filename, content)]
+
+
+def _zip_reports(content: bytes, reject: Callable[[str], None]) -> list[tuple[str, bytes]]:
+    reports: list[tuple[str, bytes]] = []
+    expanded = 0
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        members = archive.infolist()
+        if len(members) > MAX_ZIP_ENTRIES:
+            raise ValueError("DMARC zip attachment exceeds the entry-count limit")
+        candidates = [
+            member
+            for member in members
+            if not member.is_dir() and member.filename.lower().endswith(".xml")
+        ]
+        if len(candidates) > MAX_ZIP_REPORTS:
+            raise ValueError("DMARC zip attachment exceeds the report-count limit")
+        for member in candidates:
+            if member.file_size > MAX_REPORT_BYTES:
+                reject("DMARC zip member exceeds the decompressed size limit")
+                continue
+            try:
+                with archive.open(member) as report_file:
+                    xml_bytes = _read_bounded(report_file)
+            except (
+                OSError,
+                EOFError,
+                RuntimeError,
+                NotImplementedError,
+                ValueError,
+                zipfile.BadZipFile,
+                zlib.error,
+            ):
+                reject("DMARC zip member could not be read within the archive limits")
+                continue
+            expanded += len(xml_bytes)
+            if expanded > MAX_REPORT_BYTES:
+                raise ValueError("DMARC zip attachment exceeds the decompressed size limit")
+            reports.append((member.filename, xml_bytes))
+    if not reports:
+        raise ValueError("DMARC zip attachment contains no readable XML report")
+    return reports
+
+
+def unpack_report(filename: str, content: bytes) -> bytes:
+    """Return XML bytes from a plain, gzip, or single-report zip attachment."""
+    reports = unpack_reports(filename, content)
+    if len(reports) != 1:
+        raise ValueError("DMARC zip attachment must contain exactly one XML report")
+    return reports[0][1]
 
 
 def _provider_name(domains: list[str]) -> str:
@@ -89,6 +146,21 @@ def _classification(dkim: str, spf: str, disposition: str, reasons: list[dict[st
     return "non_compliant"
 
 
+def _strip_dmarc_namespace(root: ElementTree.Element) -> None:
+    """Read a DMARC 2.0 report like an RFC 7489 report.
+
+    Only the published DMARC namespaces are removed. A report in any other
+    namespace keeps its qualified tags and is rejected by the caller.
+    """
+    for namespace in DMARC_NAMESPACES:
+        prefix = "{" + namespace + "}"
+        if root.tag == prefix + "feedback":
+            for element in root.iter():
+                if isinstance(element.tag, str) and element.tag.startswith(prefix):
+                    element.tag = element.tag[len(prefix):]
+            return
+
+
 def parse_dmarc_xml(xml_bytes: bytes) -> dict[str, Any]:
     """Parse one RFC 7489 aggregate report without expanding external entities."""
     upper_prefix = xml_bytes[:4096].upper()
@@ -102,9 +174,10 @@ def parse_dmarc_xml(xml_bytes: bytes) -> dict[str, Any]:
     except ElementTree.ParseError as exc:
         raise ValueError(f"Invalid DMARC XML: {exc}") from exc
 
+    _strip_dmarc_namespace(root)
     metadata = root.find("report_metadata")
     policy = root.find("policy_published")
-    if metadata is None or policy is None:
+    if root.tag != "feedback" or metadata is None or policy is None:
         raise ValueError("XML is not a DMARC aggregate report")
 
     date_begin = _integer(_text(metadata, "date_range/begin"))
